@@ -140,28 +140,51 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     (async () => {
       const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const hasVisibleClient = clients.some((c) => c.visibilityState === 'visible');
+      // Only treat the app as actively open when a window is actually focused AND visible.
+      // Background/covered/minimized windows still need an audible OS notification.
+      const hasFocusedClient = clients.some((c) => c.focused && c.visibilityState === 'visible');
 
       // Forward to open windows so they play custom Web Audio + update countdown dial & log
       for (const client of clients) {
         client.postMessage({ type: 'PUSH_CHIME', payload });
       }
 
+      // Close any previous chime notification so the new chime always pops up and rings
+      // freshly even if the user never dismissed or reacted to the previous notification.
+      const isTest = payload.type === 'test';
+      const notificationTag = isTest
+        ? 'time-feel-test'
+        : `time-feel-chime-${payload.count || payload.firedAt}`;
+
+      if (!isTest) {
+        try {
+          const existing = await self.registration.getNotifications();
+          for (const n of existing) {
+            if (typeof n.tag === 'string' && n.tag.startsWith('time-feel-chime')) {
+              n.close();
+            }
+          }
+        } catch {
+          // Ignore if getNotifications is unavailable
+        }
+      }
+
       // Always call showNotification (required by Safari iOS & Chrome push policy).
-      // When a visible tab is already open, silence the OS chime so custom Web Audio doesn't double-sound.
-      const silent = hasVisibleClient ? true : Boolean(payload.silentInBackground);
+      // Only silence the OS sound when the user is actively focused on the app (so custom
+      // Web Audio plays cleanly without double-sounding), unless explicitly muted/banner-only.
+      const silent = hasFocusedClient ? true : Boolean(payload.silentInBackground);
       const baseOptions = {
         body: payload.body,
         icon: './icon-192.png',
         badge: './icon-192.png',
-        tag: payload.tag || 'time-feel-chime',
+        tag: notificationTag,
         silent,
         requireInteraction: Boolean(payload.requireInteraction),
       };
 
       const richOptions = {
         ...baseOptions,
-        renotify: !hasVisibleClient,
+        renotify: true,
         actions: [
           { action: 'snooze', title: '+1m Snooze' },
           { action: 'pause', title: 'Pause' },
@@ -169,7 +192,7 @@ self.addEventListener('push', (event) => {
       };
 
       const vib = payload.vibration && payload.vibration !== 'off' ? VIBRATION_PATTERNS[payload.vibration] : null;
-      if (vib && !hasVisibleClient) {
+      if (vib && !hasFocusedClient) {
         richOptions.vibrate = vib;
       }
 

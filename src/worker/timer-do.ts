@@ -234,37 +234,58 @@ export class TimerScheduler extends DurableObject<Env> {
     const elapsedMs = row.started_at !== null ? nowMs - row.started_at : 0;
     const sessionComplete = checkSessionLimitReached(settings, nextCount, row.started_at, nowMs);
 
+    // Always schedule the next alarm BEFORE calling external push endpoints so
+    // the next interval starts immediately even if a push request is slow or fails.
     let nextFireAt: number | null = null;
     let nextDurationMs = row.current_duration_ms;
     if (!sessionComplete) {
       const next = computeNextFire(settings, nowMs);
       nextFireAt = next.nextFireAt;
       nextDurationMs = next.durationMs;
+      this.ctx.storage.sql.exec(
+        'UPDATE timer_state SET chime_count = ?, next_fire_at = ?, current_duration_ms = ?, updated_at = ? WHERE id = 1',
+        nextCount,
+        nextFireAt,
+        nextDurationMs,
+        nowMs
+      );
+      await this.ctx.storage.setAlarm(nextFireAt);
+    } else {
+      this.ctx.storage.sql.exec(
+        'UPDATE timer_state SET running = 0, next_fire_at = NULL, chime_count = ?, updated_at = ? WHERE id = 1',
+        nextCount,
+        nowMs
+      );
+      await this.ctx.storage.deleteAlarm();
     }
 
     // Deliver encrypted Web Push unless skipped due to quiet hours
-    if (!quiet) {
-      const body = sessionComplete
-        ? `${buildPushBody(settings, nextCount, elapsedMs, now)} (Session complete)`
-        : buildPushBody(settings, nextCount, elapsedMs, now);
+    if (quiet) {
+      return;
+    }
 
-      const payload: PushChimePayload = {
-        type: 'chime',
-        title: (settings.notificationTitle || 'Time Check').trim(),
-        body,
-        count: nextCount,
-        firedAt: nowMs,
-        nextFireAt,
-        durationMs: nextDurationMs,
-        intervalLabel: formatIntervalLabel(settings),
-        silentInBackground: settings.muted || settings.deliveryMode === 'banner_only',
-        vibration: settings.vibration,
-        requireInteraction: settings.requireInteraction,
-        tag: 'time-feel-chime',
-        skippedQuiet: false,
-        sessionComplete,
-      };
+    const body = sessionComplete
+      ? `${buildPushBody(settings, nextCount, elapsedMs, now)} (Session complete)`
+      : buildPushBody(settings, nextCount, elapsedMs, now);
 
+    const payload: PushChimePayload = {
+      type: 'chime',
+      title: (settings.notificationTitle || 'Time Check').trim(),
+      body,
+      count: nextCount,
+      firedAt: nowMs,
+      nextFireAt,
+      durationMs: nextDurationMs,
+      intervalLabel: formatIntervalLabel(settings),
+      silentInBackground: settings.muted || settings.deliveryMode === 'banner_only',
+      vibration: settings.vibration,
+      requireInteraction: settings.requireInteraction,
+      tag: 'time-feel-chime',
+      skippedQuiet: false,
+      sessionComplete,
+    };
+
+    try {
       const pushResult = await sendWebPush(
         {
           endpoint: row.endpoint,
@@ -285,6 +306,7 @@ export class TimerScheduler extends DurableObject<Env> {
       if (pushResult.gone) {
         console.log(JSON.stringify({ event: 'push_subscription_gone', status: pushResult.status }));
         this.ctx.storage.sql.exec('DELETE FROM timer_state WHERE id = 1');
+        await this.ctx.storage.deleteAlarm();
         return;
       }
 
@@ -302,39 +324,45 @@ export class TimerScheduler extends DurableObject<Env> {
           this.ctx.storage.sql.exec(
             'UPDATE timer_state SET running = 0, next_fire_at = NULL, consecutive_failures = ?, updated_at = ? WHERE id = 1',
             failures,
-            nowMs
+            Date.now()
           );
+          await this.ctx.storage.deleteAlarm();
           return;
         }
         this.ctx.storage.sql.exec(
-          'UPDATE timer_state SET consecutive_failures = ?, chime_count = ?, next_fire_at = ?, current_duration_ms = ?, updated_at = ? WHERE id = 1',
+          'UPDATE timer_state SET consecutive_failures = ?, updated_at = ? WHERE id = 1',
           failures,
-          nextCount,
-          nextFireAt,
-          nextDurationMs,
-          nowMs
+          Date.now()
         );
-        if (nextFireAt !== null) await this.ctx.storage.setAlarm(nextFireAt);
         return;
       }
-    }
 
-    if (sessionComplete || nextFireAt === null) {
       this.ctx.storage.sql.exec(
-        'UPDATE timer_state SET running = 0, next_fire_at = NULL, chime_count = ?, consecutive_failures = 0, updated_at = ? WHERE id = 1',
-        nextCount,
-        nowMs
+        'UPDATE timer_state SET consecutive_failures = 0, updated_at = ? WHERE id = 1',
+        Date.now()
       );
-      return;
+      console.log(
+        JSON.stringify({
+          event: 'push_chime_sent',
+          count: nextCount,
+          status: pushResult.status,
+          nextFireAt,
+        })
+      );
+    } catch (err) {
+      const failures = row.consecutive_failures + 1;
+      console.error(
+        JSON.stringify({
+          event: 'push_send_exception',
+          failures,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      this.ctx.storage.sql.exec(
+        'UPDATE timer_state SET consecutive_failures = ?, updated_at = ? WHERE id = 1',
+        failures,
+        Date.now()
+      );
     }
-
-    this.ctx.storage.sql.exec(
-      'UPDATE timer_state SET chime_count = ?, next_fire_at = ?, current_duration_ms = ?, consecutive_failures = 0, updated_at = ? WHERE id = 1',
-      nextCount,
-      nextFireAt,
-      nextDurationMs,
-      nowMs
-    );
-    await this.ctx.storage.setAlarm(nextFireAt);
   }
 }

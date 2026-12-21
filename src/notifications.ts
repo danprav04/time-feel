@@ -132,6 +132,18 @@ export async function dispatchSystemNotification(opts: DispatchOptions): Promise
     try {
       const reg = await navigator.serviceWorker.getRegistration();
       if (reg && reg.active) {
+        if (!opts.tag || opts.tag.startsWith('time-feel-chime')) {
+          try {
+            const existing = await reg.getNotifications();
+            for (const n of existing) {
+              if (typeof n.tag === 'string' && n.tag.startsWith('time-feel-chime')) {
+                n.close();
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
         try {
           await reg.showNotification(opts.title, extendedOptions);
           return true;

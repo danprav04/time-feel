@@ -111,24 +111,12 @@ let timer: TimerSnapshot = initialSnap ?? {
 // Reconcile stale snapshot if app was closed while running
 if (timer.running && timer.nextFireAt !== null && timer.nextFireAt < Date.now() - 2000) {
   const next = computeNextFire(settings, Date.now());
-  if (settings.backgroundPush && permission === 'granted') {
-    // Background push has been keeping the timer alive; snap forward smoothly
-    timer = {
-      ...timer,
-      nextFireAt: next.nextFireAt,
-      currentDurationMs: next.durationMs,
-      pausedRemainingMs: null,
-    };
-  } else {
-    // Local-only mode: avoid blasting missed alerts on reopen
-    timer = {
-      ...timer,
-      running: false,
-      nextFireAt: null,
-      pausedRemainingMs: null,
-      currentDurationMs: next.durationMs,
-    };
-  }
+  timer = {
+    ...timer,
+    nextFireAt: next.nextFireAt,
+    currentDurationMs: next.durationMs,
+    pausedRemainingMs: null,
+  };
   saveTimerSnapshot(timer);
 }
 
@@ -295,13 +283,28 @@ function schedulePushSync(immediate = false): void {
   }
 
   const run = async () => {
+    // If local interval is below the 15s push minimum, pause any existing server alarm
+    // so a 15s push never collides with or resets the fast local timer.
+    const fastLocalMode = timer.running && getBaseIntervalMs(settings) < 15_000;
+    if (fastLocalMode && pushStatus !== 'active') {
+      pushStatus = 'idle';
+      updatePushBadgeDOM();
+      return;
+    }
+    const payloadTimer = fastLocalMode ? { ...timer, running: false, nextFireAt: null } : timer;
+
     pushStatus = 'syncing';
     updatePushBadgeDOM();
-    const res = await syncPushTimer(timer, settings);
+    const res = await syncPushTimer(payloadTimer, settings);
     if (res.ok) {
       pushStatus = 'active';
-      // Align local dial cleanly with server-accepted nextFireAt when running
-      if (timer.running && typeof res.nextFireAt === 'number' && Math.abs((timer.nextFireAt ?? 0) - res.nextFireAt) > 1500) {
+      // Align local dial cleanly with server-accepted nextFireAt when running in push mode
+      if (
+        !fastLocalMode &&
+        timer.running &&
+        typeof res.nextFireAt === 'number' &&
+        Math.abs((timer.nextFireAt ?? 0) - res.nextFireAt) > 1500
+      ) {
         timer.nextFireAt = res.nextFireAt;
         saveTimerSnapshot(timer);
       }
@@ -422,6 +425,7 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
 
   if (!isTest) {
     timer.chimeCount = count;
+    saveTimerSnapshot(timer);
     const entry: ChimeLogEntry = {
       id: `${now.getTime()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: now.getTime(),
@@ -433,12 +437,12 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
     };
     logEntries = [entry, ...logEntries].slice(0, 60);
     saveLog(logEntries);
+    renderLogSection();
+    updateDialDOM(now.getTime());
   }
 
   if (quiet) {
     showToast('Chime skipped — quiet hours active');
-    updateDialDOM(now.getTime());
-    renderLogSection();
     return;
   }
 
@@ -447,17 +451,21 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
   flashDocumentTitle(title);
 
   // Audio playback
+  const isActivelyFocused = document.visibilityState === 'visible' && document.hasFocus();
   const shouldPlayCustomAudio =
     !settings.muted &&
     (settings.deliveryMode === 'custom_silent' || settings.deliveryMode === 'sound_only');
+  let customAudioPlayed = false;
   if (shouldPlayCustomAudio) {
-    void audioEngine.play({
+    customAudioPlayed = await audioEngine.play({
       soundId: settings.soundId,
       volume: settings.volume,
       pitch: settings.pitch,
       repeatCount: settings.repeatCount,
     });
-    triggerWavePulse(settings.repeatCount > 1 ? 1900 : 1200);
+    if (customAudioPlayed) {
+      triggerWavePulse(settings.repeatCount > 1 ? 1900 : 1200);
+    }
   }
 
   // Test button sends a real end-to-end Worker Web Push test when Background Push is active
@@ -466,27 +474,46 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
     if (res.ok) {
       pushStatus = 'active';
       updatePushBadgeDOM();
-      showToast('Background push test sent!');
+      if (!customAudioPlayed && !settings.muted) {
+        await dispatchSystemNotification({
+          title,
+          body,
+          silent: false,
+          vibration: settings.vibration,
+          requireInteraction: false,
+          tag: 'time-feel-test',
+        });
+      }
+      showToast('Test chime & background push sent!');
       return;
     }
     // Fall back to local notification if server push unavailable
   }
 
-  // System notification (skip duplicate local banner when Background Push is already delivering it)
+  // Always guarantee an audible alert:
+  // If Web Audio couldn't play (suspended/blocked) OR the user is unfocused/away, let the OS ring!
+  const needsAudibleFallback =
+    !settings.muted &&
+    settings.deliveryMode !== 'banner_only' &&
+    (!customAudioPlayed || !isActivelyFocused);
+
   const shouldShowLocalBanner =
     settings.deliveryMode !== 'sound_only' &&
     !fromPush &&
-    (isTest || !(isUsingBackgroundPush() && pushStatus === 'active'));
+    (isTest || needsAudibleFallback || !(isUsingBackgroundPush() && pushStatus === 'active'));
 
   if (shouldShowLocalBanner && permission === 'granted') {
-    const osSilent = settings.muted || settings.deliveryMode !== 'os_default';
+    const osSilent =
+      settings.muted ||
+      settings.deliveryMode === 'banner_only' ||
+      (settings.deliveryMode === 'custom_silent' && customAudioPlayed && isActivelyFocused);
     await dispatchSystemNotification({
       title,
       body,
       silent: osSilent,
       vibration: settings.vibration,
       requireInteraction: settings.requireInteraction,
-      tag: isTest ? 'time-feel-test' : 'time-feel-chime',
+      tag: isTest ? 'time-feel-test' : `time-feel-chime-${count}`,
     });
   } else if (shouldShowLocalBanner && isTest && permission !== 'granted') {
     showToast('Sound played · Enable notifications for OS banners');
@@ -496,22 +523,21 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
   if (isTest) {
     showToast(`Test chime sent (${settings.soundId === 'custom' ? customAudioMeta?.name ?? 'Custom' : SOUND_CATALOG.find((s) => s.id === settings.soundId)?.label})`);
   }
-
-  if (!isTest) {
-    renderLogSection();
-    updateDialDOM(now.getTime());
-  }
 }
 
 function handleTimerTick(now: number): void {
   if (!timer.running || timer.nextFireAt === null) return;
 
   if (now >= timer.nextFireAt) {
-    void fireChime();
+    const upcomingCount = timer.chimeCount + 1;
+    const isLast = checkSessionLimitReached(settings, upcomingCount, timer.startedAt, now);
 
-    if (checkSessionLimitReached(settings, timer.chimeCount, timer.startedAt, now)) {
+    // Immediately start the next interval synchronously before ringing/awaiting anything
+    // so the timer never waits for the user to react or dismiss a notification.
+    if (isLast) {
+      void fireChime();
       stopTimer(true);
-      showToast(`Session complete · ${timer.chimeCount} chime(s)`, 4000);
+      showToast(`Session complete · ${upcomingCount} chime(s)`, 4000);
       return;
     }
 
@@ -520,6 +546,8 @@ function handleTimerTick(now: number): void {
     timer.currentDurationMs = next.durationMs;
     saveTimerSnapshot(timer);
     updateDialDOM(now);
+
+    void fireChime();
   } else {
     updateDocumentTitle();
   }
@@ -1697,21 +1725,33 @@ async function registerServiceWorker(): Promise<void> {
           showToast('Background push received!');
           return;
         }
-        void fireChime({
-          fromPush: true,
-          pushCount: p.count,
-          pushBody: p.body,
-        });
+        // Always start/sync the next countdown immediately without waiting for user input
         if (p.sessionComplete) {
+          void fireChime({
+            fromPush: true,
+            pushCount: p.count,
+            pushBody: p.body,
+          });
           stopTimer(false);
           showToast('Session complete', 4000);
-        } else if (typeof p.nextFireAt === 'number' && p.nextFireAt > Date.now()) {
-          timer.nextFireAt = p.nextFireAt;
-          if (typeof p.durationMs === 'number' && p.durationMs > 0) {
-            timer.currentDurationMs = p.durationMs;
+        } else {
+          if (
+            getBaseIntervalMs(settings) >= 15_000 &&
+            typeof p.nextFireAt === 'number' &&
+            p.nextFireAt > Date.now()
+          ) {
+            timer.nextFireAt = p.nextFireAt;
+            if (typeof p.durationMs === 'number' && p.durationMs > 0) {
+              timer.currentDurationMs = p.durationMs;
+            }
+            saveTimerSnapshot(timer);
+            updateDialDOM(Date.now());
           }
-          saveTimerSnapshot(timer);
-          updateDialDOM(Date.now());
+          void fireChime({
+            fromPush: true,
+            pushCount: p.count,
+            pushBody: p.body,
+          });
         }
       }
     }
@@ -1725,6 +1765,7 @@ async function registerServiceWorker(): Promise<void> {
 
   try {
     const reg = await navigator.serviceWorker.register('./sw.js');
+    void reg.update().catch(() => undefined);
     if (reg.waiting) {
       pendingUpdateWorker = reg.waiting;
       render();
@@ -1776,6 +1817,18 @@ function handleLaunchParams(): void {
     }, 350);
   }
 }
+
+// Auto-unlock Web Audio on the first user gesture anywhere on the page
+const unlockOnce = () => {
+  void audioEngine.unlock().then((ok) => {
+    if (ok) {
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+    }
+  });
+};
+window.addEventListener('pointerdown', unlockOnce, { passive: true });
+window.addEventListener('keydown', unlockOnce, { passive: true });
 
 // Boot
 applyAccent(settings.accent);

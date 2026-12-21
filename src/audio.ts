@@ -25,15 +25,20 @@ class AudioEngine {
     return this.ctx;
   }
 
-  public async unlock(): Promise<void> {
+  public async unlock(): Promise<boolean> {
     try {
       const ctx = this.ensureContext();
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }
+      return ctx.state === 'running';
     } catch {
-      // Browser blocked autoplay until user gesture
+      return false;
     }
+  }
+
+  public isRunning(): boolean {
+    return this.ctx !== null && this.ctx.state === 'running';
   }
 
   public invalidateCustomBuffer(): void {
@@ -94,27 +99,33 @@ class AudioEngine {
     }
   }
 
-  public async play(options: PlayOptions): Promise<void> {
+  public async play(options: PlayOptions): Promise<boolean> {
     this.clearPendingRepeats();
 
     const vol = Math.max(0, Math.min(1, options.volume));
-    if (vol <= 0.001) return;
+    if (vol <= 0.001) return true;
 
     let ctx: AudioContext;
     try {
       ctx = this.ensureContext();
       if (ctx.state === 'suspended') {
-        await ctx.resume();
+        await Promise.race([
+          ctx.resume(),
+          new Promise<void>((_, reject) => window.setTimeout(() => reject(new Error('timeout')), 350)),
+        ]);
+      }
+      if (ctx.state !== 'running') {
+        return false;
       }
     } catch {
-      return;
+      return false;
     }
 
     const spacingMs = options.soundId === 'woodblock' || options.soundId === 'tick' ? 320 : 680;
     const total = options.repeatCount;
 
     for (let i = 0; i < total; i += 1) {
-      const gainScale = Math.pow(0.76, i);
+      const gainScale = Math.pow(0.78, i);
       const run = () => {
         void this.playOnce(ctx, options.soundId, vol * gainScale, options.pitch);
       };
@@ -125,6 +136,7 @@ class AudioEngine {
         this.repeatTimers.push(id);
       }
     }
+    return true;
   }
 
   private clearPendingRepeats(): void {
@@ -141,9 +153,17 @@ class AudioEngine {
     pitch: number
   ): Promise<void> {
     const now = ctx.currentTime;
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.setValueAtTime(-10, now);
+    compressor.knee.setValueAtTime(12, now);
+    compressor.ratio.setValueAtTime(6, now);
+    compressor.attack.setValueAtTime(0.003, now);
+    compressor.release.setValueAtTime(0.18, now);
+    compressor.connect(ctx.destination);
+
     const master = ctx.createGain();
-    master.gain.setValueAtTime(volume, now);
-    master.connect(ctx.destination);
+    master.gain.setValueAtTime(Math.min(1.4, volume * 1.25), now);
+    master.connect(compressor);
 
     if (soundId === 'custom') {
       const buffer = await this.ensureCustomBuffer(ctx);
@@ -214,70 +234,71 @@ class AudioEngine {
     osc.stop(startTime + attack + decay + 0.05);
   }
 
-  // Warm Tibetan singing bowl with subtle shimmering beat frequency
+  // Warm Tibetan singing bowl with clear speaker presence & shimmering beat frequency
   private synthBowl(ctx: AudioContext, dest: AudioNode, t: number, p: number): void {
-    const base = 256 * p;
-    this.tone(ctx, dest, 'sine', base, t, 0.035, 3.6, 0.42);
-    this.tone(ctx, dest, 'sine', base + 1.8, t, 0.05, 3.4, 0.24);
-    this.tone(ctx, dest, 'sine', base * 2.756, t, 0.015, 1.9, 0.14);
-    this.tone(ctx, dest, 'sine', base * 5.404, t, 0.008, 0.9, 0.045);
+    const base = 330 * p;
+    this.tone(ctx, dest, 'sine', base, t, 0.018, 3.2, 0.52);
+    this.tone(ctx, dest, 'sine', base + 2.1, t, 0.028, 3.0, 0.30);
+    this.tone(ctx, dest, 'sine', base * 2.0, t, 0.01, 2.1, 0.24);
+    this.tone(ctx, dest, 'sine', base * 2.756, t, 0.008, 1.6, 0.16);
+    this.tone(ctx, dest, 'sine', base * 5.404, t, 0.005, 0.75, 0.055);
   }
 
   // Crystalline glass fifth (E5 + B5)
   private synthChime(ctx: AudioContext, dest: AudioNode, t: number, p: number): void {
     const e5 = 659.25 * p;
     const b5 = 987.77 * p;
-    this.tone(ctx, dest, 'sine', e5, t, 0.008, 1.85, 0.36);
-    this.tone(ctx, dest, 'sine', e5 * 2, t, 0.005, 0.85, 0.09);
-    this.tone(ctx, dest, 'sine', b5, t + 0.075, 0.008, 1.65, 0.24);
-    this.tone(ctx, dest, 'triangle', b5 * 2, t + 0.075, 0.005, 0.65, 0.035);
+    this.tone(ctx, dest, 'sine', e5, t, 0.006, 1.9, 0.52);
+    this.tone(ctx, dest, 'sine', e5 * 2, t, 0.004, 0.9, 0.14);
+    this.tone(ctx, dest, 'sine', b5, t + 0.075, 0.006, 1.7, 0.36);
+    this.tone(ctx, dest, 'triangle', b5 * 2, t + 0.075, 0.004, 0.65, 0.06);
   }
 
   // Gentle temple bell
   private synthBell(ctx: AudioContext, dest: AudioNode, t: number, p: number): void {
-    const f = 440 * p;
-    this.tone(ctx, dest, 'sine', f, t, 0.004, 2.5, 0.42);
-    this.tone(ctx, dest, 'sine', f * 2.0, t, 0.003, 1.5, 0.18);
-    this.tone(ctx, dest, 'sine', f * 2.41, t, 0.003, 1.1, 0.11);
-    this.tone(ctx, dest, 'sine', f * 3.85, t, 0.002, 0.55, 0.055);
+    const f = 523.25 * p;
+    this.tone(ctx, dest, 'sine', f, t, 0.004, 2.5, 0.58);
+    this.tone(ctx, dest, 'sine', f * 2.0, t, 0.003, 1.5, 0.26);
+    this.tone(ctx, dest, 'sine', f * 2.41, t, 0.003, 1.1, 0.16);
+    this.tone(ctx, dest, 'sine', f * 3.85, t, 0.002, 0.55, 0.075);
   }
 
   // Crisp hollow woodblock / mokugyo
   private synthWoodblock(ctx: AudioContext, dest: AudioNode, t: number, p: number): void {
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(860 * p, t);
-    filter.Q.setValueAtTime(4.2, t);
+    filter.frequency.setValueAtTime(900 * p, t);
+    filter.Q.setValueAtTime(3.6, t);
     filter.connect(dest);
 
-    this.tone(ctx, filter, 'triangle', 720 * p, t, 0.003, 0.14, 0.72, 420 * p);
-    this.tone(ctx, dest, 'sine', 960 * p, t, 0.002, 0.09, 0.24, 600 * p);
+    this.tone(ctx, filter, 'triangle', 760 * p, t, 0.003, 0.16, 0.9, 440 * p);
+    this.tone(ctx, dest, 'sine', 980 * p, t, 0.002, 0.10, 0.36, 600 * p);
   }
 
   // Modern clean two-note alert
   private synthDouble(ctx: AudioContext, dest: AudioNode, t: number, p: number): void {
-    this.tone(ctx, dest, 'sine', 523.25 * p, t, 0.006, 0.45, 0.34);
-    this.tone(ctx, dest, 'sine', 783.99 * p, t + 0.13, 0.006, 0.65, 0.36);
-    this.tone(ctx, dest, 'triangle', 1567.98 * p, t + 0.13, 0.004, 0.28, 0.05);
+    this.tone(ctx, dest, 'sine', 587.33 * p, t, 0.005, 0.45, 0.48);
+    this.tone(ctx, dest, 'sine', 880.0 * p, t + 0.13, 0.005, 0.68, 0.52);
+    this.tone(ctx, dest, 'triangle', 1760.0 * p, t + 0.13, 0.003, 0.28, 0.08);
   }
 
   // Lush soft triad chord swell (F major 9 feel)
   private synthHorizon(ctx: AudioContext, dest: AudioNode, t: number, p: number): void {
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(1100 * p, t);
-    filter.frequency.exponentialRampToValueAtTime(520 * p, t + 2.2);
+    filter.frequency.setValueAtTime(1400 * p, t);
+    filter.frequency.exponentialRampToValueAtTime(620 * p, t + 2.2);
     filter.connect(dest);
 
     const freqs = [349.23, 440.0, 523.25, 659.25];
     freqs.forEach((f, idx) => {
-      this.tone(ctx, filter, 'triangle', f * p, t + idx * 0.02, 0.28, 2.25, 0.14);
+      this.tone(ctx, filter, 'triangle', f * p, t + idx * 0.02, 0.16, 2.25, 0.24);
     });
   }
 
   // Subtle stealth minimal pulse
   private synthTick(ctx: AudioContext, dest: AudioNode, t: number, p: number): void {
-    this.tone(ctx, dest, 'sine', 380 * p, t, 0.004, 0.11, 0.28, 220 * p);
+    this.tone(ctx, dest, 'sine', 440 * p, t, 0.003, 0.12, 0.42, 260 * p);
   }
 }
 

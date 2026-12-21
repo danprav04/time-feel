@@ -6,7 +6,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   jitterPercent: 0,
   alignToClock: false,
   soundId: 'bowl',
-  volume: 0.72,
+  volume: 0.85,
   pitch: 1.0,
   repeatCount: 1,
   muted: false,
