@@ -1,0 +1,62 @@
+{
+  "name": "Time Feel — Interval Chime",
+  "short_name": "Time Feel",
+  "description": "A calm, customizable interval notification and sound chime PWA to feel the passing of time.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#08090A",
+  "theme_color": "#08090A",
+  "categories": ["productivity", "lifestyle", "utilities"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Start 5-minute chime",
+      "short_name": "5 min",
+      "description": "Open and start a 5-minute interval timer",
+      "url": "/?interval=5&autostart=1",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Start 15-minute chime",
+      "short_name": "15 min",
+      "description": "Open and start a 15-minute interval timer",
+      "url": "/?interval=15&autostart=1",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Test Chime",
+      "short_name": "Test",
+      "description": "Open and fire a test notification chime",
+      "url": "/?test=1",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }]
+    }
+  ]
+}
