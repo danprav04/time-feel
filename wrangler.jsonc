@@ -1,12 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
   "name": "time-feel",
+  "main": "src/worker/index.ts",
   "compatibility_date": "2026-12-21",
-  "assets": {
-    "directory": "./dist",
-    "not_found_handling": "single-page-application",
-    "html_handling": "auto-trailing-slash"
-  },
   "workers_dev": true,
   "routes": [
     {
@@ -14,6 +10,31 @@
       "custom_domain": true
     }
   ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "html_handling": "auto-trailing-slash",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TIMER_DO",
+        "class_name": "TimerScheduler"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TimerScheduler"]
+    }
+  ],
+  "vars": {
+    "VAPID_PUBLIC_KEY": "BJLE4gpfHifBy6uY5A7l91S2Q_thVkE8w2qkogVeMc46fLV_KXS9NyGEuQGUnluIRl0zRaS5EuSJ-_HpIIXTqO0",
+    "VAPID_SUBJECT": "mailto:daniprav@gmail.com"
+  },
   "observability": {
     "enabled": true,
     "logs": {

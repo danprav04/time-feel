@@ -486,6 +486,58 @@ button {
   flex-wrap: wrap;
 }
 
+/* Background push status pill */
+.push-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-hairline);
+}
+
+.push-status-pill .push-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-disabled);
+  flex-shrink: 0;
+}
+
+.push-status-pill.ok {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.22);
+}
+
+.push-status-pill.ok .push-dot {
+  background: var(--emerald);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.65);
+}
+
+.push-status-pill.warn {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.08);
+  border-color: rgba(245, 158, 11, 0.24);
+}
+
+.push-status-pill.warn .push-dot {
+  background: var(--amber);
+}
+
+.push-status-pill.syncing {
+  color: var(--accent-bright);
+  border-color: rgba(var(--accent-rgb), 0.28);
+}
+
+.push-status-pill.syncing .push-dot {
+  background: var(--accent-bright);
+}
+
 /* Interval picker strip */
 .interval-panel {
   width: 100%;

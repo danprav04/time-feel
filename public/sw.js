@@ -1,6 +1,12 @@
-/* Time Feel Service Worker — Offline Shell & Rich Notifications */
+/* Time Feel Service Worker — Offline Shell, Web Push & Rich Notifications */
 const CACHE_NAME = '__CACHE_VERSION__';
 const PRECACHE_ASSETS = /*__PRECACHE_ASSETS__*/[];
+
+const VIBRATION_PATTERNS = {
+  gentle: [140],
+  double: [120, 90, 120],
+  pulse: [80, 60, 160, 60, 80],
+};
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -30,6 +36,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
+  // Never cache Worker API endpoints or sw.js
+  if (url.pathname.startsWith('/api/') || url.pathname.endsWith('/sw.js')) return;
+
   // Network-first for navigation requests so updates propagate cleanly while staying offline-safe.
   if (request.mode === 'navigate') {
     event.respondWith(
@@ -45,9 +54,6 @@ self.addEventListener('fetch', (event) => {
     );
     return;
   }
-
-  // Never serve stale sw.js
-  if (url.pathname.endsWith('/sw.js')) return;
 
   // Cache-first for immutable hashed assets
   if (url.pathname.includes('/assets/')) {
@@ -101,24 +107,123 @@ self.addEventListener('message', (event) => {
   }
 });
 
+// Background Web Push delivery — works even when tab is closed or phone screen is locked
+self.addEventListener('push', (event) => {
+  let payload = {
+    type: 'chime',
+    title: 'Time Check',
+    body: 'Interval chime',
+    count: 1,
+    firedAt: Date.now(),
+    nextFireAt: null,
+    durationMs: 0,
+    intervalLabel: '5m',
+    silentInBackground: false,
+    vibration: 'gentle',
+    requireInteraction: false,
+    tag: 'time-feel-chime',
+    skippedQuiet: false,
+    sessionComplete: false,
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        payload = { ...payload, ...parsed };
+      }
+    } catch {
+      payload.body = event.data.text() || payload.body;
+    }
+  }
+
+  event.waitUntil(
+    (async () => {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const hasVisibleClient = clients.some((c) => c.visibilityState === 'visible');
+
+      // Forward to open windows so they play custom Web Audio + update countdown dial & log
+      for (const client of clients) {
+        client.postMessage({ type: 'PUSH_CHIME', payload });
+      }
+
+      // Always call showNotification (required by Safari iOS & Chrome push policy).
+      // When a visible tab is already open, silence the OS chime so custom Web Audio doesn't double-sound.
+      const silent = hasVisibleClient ? true : Boolean(payload.silentInBackground);
+      const baseOptions = {
+        body: payload.body,
+        icon: './icon-192.png',
+        badge: './icon-192.png',
+        tag: payload.tag || 'time-feel-chime',
+        silent,
+        requireInteraction: Boolean(payload.requireInteraction),
+      };
+
+      const richOptions = {
+        ...baseOptions,
+        renotify: !hasVisibleClient,
+        actions: [
+          { action: 'snooze', title: '+1m Snooze' },
+          { action: 'pause', title: 'Pause' },
+        ],
+      };
+
+      const vib = payload.vibration && payload.vibration !== 'off' ? VIBRATION_PATTERNS[payload.vibration] : null;
+      if (vib && !hasVisibleClient) {
+        richOptions.vibrate = vib;
+      }
+
+      try {
+        await self.registration.showNotification(payload.title || 'Time Check', richOptions);
+      } catch {
+        await self.registration.showNotification(payload.title || 'Time Check', baseOptions);
+      }
+    })()
+  );
+});
+
+async function forwardActionToServer(action) {
+  try {
+    const sub = await self.registration.pushManager.getSubscription();
+    if (!sub) return;
+    const json = sub.toJSON();
+    if (!json.endpoint || !json.keys || !json.keys.auth) return;
+    await fetch('./api/push/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: json.endpoint,
+        auth: json.keys.auth,
+        action,
+      }),
+    });
+  } catch {
+    // Ignore offline errors
+  }
+}
+
 self.addEventListener('notificationclick', (event) => {
   const action = event.action;
   event.notification.close();
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
-      if (clients.length > 0) {
-        const client = clients[0];
-        if (action === 'pause' || action === 'snooze') {
+    (async () => {
+      if (action === 'pause' || action === 'snooze') {
+        await forwardActionToServer(action);
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of clients) {
           client.postMessage({ type: 'NOTIFICATION_ACTION', action });
-        } else {
-          client.postMessage({ type: 'NOTIFICATION_ACTION', action: 'open' });
-          return client.focus();
         }
-        return undefined;
+        return;
       }
-      if (action === 'pause' || action === 'snooze') return undefined;
-      return self.clients.openWindow('./');
-    })
+
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      if (clients.length > 0) {
+        clients[0].postMessage({ type: 'NOTIFICATION_ACTION', action: 'open' });
+        await clients[0].focus();
+        return;
+      }
+      await self.clients.openWindow('./');
+    })()
   );
 });

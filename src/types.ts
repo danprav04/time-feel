@@ -46,6 +46,7 @@ export interface AppSettings {
   flashTitle: boolean;
   wakeLock: boolean;
   keepAliveAudio: boolean;
+  backgroundPush: boolean;
   sessionLimit: SessionLimit;
   quietHoursEnabled: boolean;
   quietStart: string; // HH:MM

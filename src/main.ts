@@ -22,6 +22,12 @@ import {
   type PermState,
 } from './notifications';
 import {
+  disableBackgroundPush,
+  isPushSupported,
+  sendServerTestPush,
+  syncPushTimer,
+} from './push-client';
+import {
   checkSessionLimitReached,
   computeNextFire,
   formatCountdown,
@@ -79,6 +85,17 @@ let previewTimer: number | null = null;
 let titleFlashTimer: number | null = null;
 let rafId: number | null = null;
 let pendingUpdateWorker: ServiceWorker | null = null;
+let pushSyncTimer: number | null = null;
+let lastHandledChimeKey = '';
+
+type PushStatus = 'unsupported' | 'disabled' | 'needs_permission' | 'idle' | 'syncing' | 'active' | 'error';
+let pushStatus: PushStatus = isPushSupported()
+  ? settings.backgroundPush
+    ? permission === 'granted'
+      ? 'idle'
+      : 'needs_permission'
+    : 'disabled'
+  : 'unsupported';
 
 // Timer state (persisted so reopening resumes smoothly)
 const initialSnap = loadTimerSnapshot();
@@ -92,16 +109,26 @@ let timer: TimerSnapshot = initialSnap ?? {
 };
 
 // Reconcile stale snapshot if app was closed while running
-if (timer.running && timer.nextFireAt !== null && timer.nextFireAt < Date.now() - 5000) {
-  // Don't blast missed notifications on open; re-anchor cleanly to a fresh interval
+if (timer.running && timer.nextFireAt !== null && timer.nextFireAt < Date.now() - 2000) {
   const next = computeNextFire(settings, Date.now());
-  timer = {
-    ...timer,
-    running: false,
-    nextFireAt: null,
-    pausedRemainingMs: null,
-    currentDurationMs: next.durationMs,
-  };
+  if (settings.backgroundPush && permission === 'granted') {
+    // Background push has been keeping the timer alive; snap forward smoothly
+    timer = {
+      ...timer,
+      nextFireAt: next.nextFireAt,
+      currentDurationMs: next.durationMs,
+      pausedRemainingMs: null,
+    };
+  } else {
+    // Local-only mode: avoid blasting missed alerts on reopen
+    timer = {
+      ...timer,
+      running: false,
+      nextFireAt: null,
+      pausedRemainingMs: null,
+      currentDurationMs: next.durationMs,
+    };
+  }
   saveTimerSnapshot(timer);
 }
 
@@ -199,9 +226,105 @@ function syncKeepAliveAudio(): void {
   audioEngine.setKeepAlive(timer.running && settings.keepAliveAudio);
 }
 
+function updatePushBadgeDOM(): void {
+  const el = document.getElementById('push-status-pill');
+  if (!el) return;
+  const info = getPushStatusCopy();
+  el.className = `push-status-pill ${info.tone}`;
+  el.innerHTML = `<span class="push-dot"></span><span>${escapeHtml(info.text)}</span>`;
+}
+
+function getPushStatusCopy(): { text: string; tone: string } {
+  if (!isPushSupported()) {
+    return { text: 'Local background timer only (Web Push unsupported)', tone: 'muted' };
+  }
+  if (!settings.backgroundPush) {
+    return { text: 'Background push off — keep tab open for alerts', tone: 'muted' };
+  }
+  if (permission !== 'granted') {
+    return { text: 'Enable alerts for closed-app & lock-screen delivery', tone: 'warn' };
+  }
+  if (pushStatus === 'syncing') {
+    return { text: 'Syncing background schedule…', tone: 'syncing' };
+  }
+  if (pushStatus === 'error') {
+    return { text: 'Push sync failed — local timer still active', tone: 'warn' };
+  }
+  if (timer.running && getBaseIntervalMs(settings) < 15_000) {
+    return { text: 'Push active (≥15s min; local timer fires faster)', tone: 'ok' };
+  }
+  if (timer.running && pushStatus === 'active') {
+    return { text: 'Background push active · fires even when closed', tone: 'ok' };
+  }
+  if (pushStatus === 'active') {
+    return { text: 'Background push ready · fires even when closed', tone: 'ok' };
+  }
+  return { text: 'Background push armed · starts with timer', tone: 'muted' };
+}
+
+function isUsingBackgroundPush(): boolean {
+  return (
+    settings.backgroundPush &&
+    isPushSupported() &&
+    permission === 'granted' &&
+    settings.deliveryMode !== 'sound_only' &&
+    getBaseIntervalMs(settings) >= 15_000
+  );
+}
+
+function schedulePushSync(immediate = false): void {
+  if (!isPushSupported()) {
+    pushStatus = 'unsupported';
+    updatePushBadgeDOM();
+    return;
+  }
+  if (!settings.backgroundPush) {
+    pushStatus = 'disabled';
+    updatePushBadgeDOM();
+    return;
+  }
+  if (permission !== 'granted') {
+    pushStatus = 'needs_permission';
+    updatePushBadgeDOM();
+    return;
+  }
+
+  if (pushSyncTimer !== null) {
+    window.clearTimeout(pushSyncTimer);
+    pushSyncTimer = null;
+  }
+
+  const run = async () => {
+    pushStatus = 'syncing';
+    updatePushBadgeDOM();
+    const res = await syncPushTimer(timer, settings);
+    if (res.ok) {
+      pushStatus = 'active';
+      // Align local dial cleanly with server-accepted nextFireAt when running
+      if (timer.running && typeof res.nextFireAt === 'number' && Math.abs((timer.nextFireAt ?? 0) - res.nextFireAt) > 1500) {
+        timer.nextFireAt = res.nextFireAt;
+        saveTimerSnapshot(timer);
+      }
+    } else {
+      pushStatus = 'error';
+    }
+    updatePushBadgeDOM();
+  };
+
+  if (immediate) {
+    void run();
+  } else {
+    pushSyncTimer = window.setTimeout(() => {
+      pushSyncTimer = null;
+      void run();
+    }, 320);
+  }
+}
+
 function updateSettings(patch: Partial<AppSettings>, options?: { reRender?: boolean; resetIfIntervalChanged?: boolean }): void {
   const prevBase = getBaseIntervalMs(settings);
   const prevAlign = settings.alignToClock;
+  const prevBgPush = settings.backgroundPush;
   settings = { ...settings, ...patch };
   saveSettings(settings);
   applyAccent(settings.accent);
@@ -220,6 +343,13 @@ function updateSettings(patch: Partial<AppSettings>, options?: { reRender?: bool
     saveTimerSnapshot(timer);
   }
 
+  if (prevBgPush && !settings.backgroundPush) {
+    void disableBackgroundPush();
+    pushStatus = 'disabled';
+  } else if (settings.backgroundPush && (timer.running || prevBgPush !== settings.backgroundPush)) {
+    schedulePushSync(false);
+  }
+
   syncWakeLock();
   syncKeepAliveAudio();
 
@@ -227,6 +357,7 @@ function updateSettings(patch: Partial<AppSettings>, options?: { reRender?: bool
     render();
   } else {
     updateDialDOM(Date.now());
+    updatePushBadgeDOM();
   }
 }
 
@@ -262,17 +393,32 @@ async function playConfiguredSound(overrideForce = false): Promise<void> {
   });
 }
 
-async function fireChime(options: { isTest?: boolean } = {}): Promise<void> {
+async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCount?: number; pushBody?: string } = {}): Promise<void> {
   const now = new Date();
   const isTest = options.isTest === true;
+  const fromPush = options.fromPush === true;
   const quiet = !isTest && isWithinQuietHours(settings, now);
 
-  const count = isTest ? timer.chimeCount + 1 : timer.chimeCount + 1;
+  const count = isTest
+    ? timer.chimeCount + 1
+    : fromPush && typeof options.pushCount === 'number'
+      ? Math.max(timer.chimeCount + 1, options.pushCount)
+      : timer.chimeCount + 1;
+
+  // Deduplicate when both local dial and arriving Web Push fire for the same chime count
+  if (!isTest) {
+    const key = `chime-${count}`;
+    if (lastHandledChimeKey === key) {
+      return;
+    }
+    lastHandledChimeKey = key;
+  }
+
   const elapsedMs = timer.startedAt ? now.getTime() - timer.startedAt : 0;
   const title = (settings.notificationTitle || 'Time Check').trim();
   const body = isTest
     ? `Preview · ${buildNotificationBody(settings, Math.max(1, count), elapsedMs, now)}`
-    : buildNotificationBody(settings, count, elapsedMs, now);
+    : options.pushBody || buildNotificationBody(settings, count, elapsedMs, now);
 
   if (!isTest) {
     timer.chimeCount = count;
@@ -314,9 +460,25 @@ async function fireChime(options: { isTest?: boolean } = {}): Promise<void> {
     triggerWavePulse(settings.repeatCount > 1 ? 1900 : 1200);
   }
 
-  // System notification
-  const shouldShowBanner = settings.deliveryMode !== 'sound_only';
-  if (shouldShowBanner && permission === 'granted') {
+  // Test button sends a real end-to-end Worker Web Push test when Background Push is active
+  if (isTest && settings.backgroundPush && isPushSupported() && permission === 'granted' && settings.deliveryMode !== 'sound_only') {
+    const res = await sendServerTestPush(settings, count);
+    if (res.ok) {
+      pushStatus = 'active';
+      updatePushBadgeDOM();
+      showToast('Background push test sent!');
+      return;
+    }
+    // Fall back to local notification if server push unavailable
+  }
+
+  // System notification (skip duplicate local banner when Background Push is already delivering it)
+  const shouldShowLocalBanner =
+    settings.deliveryMode !== 'sound_only' &&
+    !fromPush &&
+    (isTest || !(isUsingBackgroundPush() && pushStatus === 'active'));
+
+  if (shouldShowLocalBanner && permission === 'granted') {
     const osSilent = settings.muted || settings.deliveryMode !== 'os_default';
     await dispatchSystemNotification({
       title,
@@ -326,7 +488,7 @@ async function fireChime(options: { isTest?: boolean } = {}): Promise<void> {
       requireInteraction: settings.requireInteraction,
       tag: isTest ? 'time-feel-test' : 'time-feel-chime',
     });
-  } else if (shouldShowBanner && isTest && permission !== 'granted') {
+  } else if (shouldShowLocalBanner && isTest && permission !== 'granted') {
     showToast('Sound played · Enable notifications for OS banners');
     return;
   }
@@ -398,6 +560,7 @@ async function startTimer(): Promise<void> {
   startAnimationLoop();
   syncWakeLock();
   syncKeepAliveAudio();
+  schedulePushSync(true);
   render();
 }
 
@@ -415,12 +578,14 @@ function pauseTimer(): void {
   stopAnimationLoop();
   syncWakeLock();
   syncKeepAliveAudio();
+  schedulePushSync(true);
   updateDocumentTitle();
   render();
 }
 
 function stopTimer(resetCount = false): void {
   const baseMs = getBaseIntervalMs(settings);
+  if (resetCount) lastHandledChimeKey = '';
   timer = {
     running: false,
     startedAt: null,
@@ -434,6 +599,7 @@ function stopTimer(resetCount = false): void {
   stopAnimationLoop();
   syncWakeLock();
   syncKeepAliveAudio();
+  schedulePushSync(true);
   updateDocumentTitle();
   render();
 }
@@ -453,6 +619,7 @@ function snoozeOneMinute(): void {
   startAnimationLoop();
   syncWakeLock();
   syncKeepAliveAudio();
+  schedulePushSync(true);
   showToast('Snoozed · next chime in 1 minute');
   render();
 }
@@ -786,6 +953,11 @@ function render(): void {
           </button>
         </div>
 
+        <div class="push-status-pill ${getPushStatusCopy().tone}" id="push-status-pill">
+          <span class="push-dot"></span>
+          <span>${escapeHtml(getPushStatusCopy().text)}</span>
+        </div>
+
         <div class="interval-panel">
           <div class="interval-row">
             <div class="pill-group" role="group" aria-label="Quick intervals">
@@ -1057,6 +1229,7 @@ function render(): void {
           </div>
 
           <div class="toggle-list">
+            ${renderSwitch('sw-bgpush', settings.backgroundPush, 'Background push (when closed)', 'Encrypted Web Push wakes your device even when closed or locked')}
             ${renderSwitch('sw-align', settings.alignToClock, 'Align to clock', 'Chime cleanly on :00, :15, :30, :45 boundaries')}
             ${renderSwitch('sw-quiet', settings.quietHoursEnabled, 'Quiet hours', 'Skip chimes automatically during a time window')}
             ${
@@ -1080,7 +1253,7 @@ function render(): void {
       <section class="card log-card" id="log-card-root" aria-label="Recent chimes log"></section>
 
       <footer class="footer-note">
-        <div>Works offline as an installed PWA. Keep the app open or running in a background tab for exact interval timing.</div>
+        <div>Works offline as an installed PWA. With Background Push active, scheduled chimes arrive even when the tab is closed or your phone is locked.</div>
         <div class="footer-shortcuts hide-mobile">
           <span class="footer-shortcut"><kbd class="kbd">Space</kbd> Start/Pause</span>
           <span class="footer-shortcut"><kbd class="kbd">T</kbd> Test</span>
@@ -1109,9 +1282,12 @@ function render(): void {
 function bindEvents(): void {
   document.getElementById('btn-enable-notif')?.addEventListener('click', async () => {
     permission = await requestNotificationPermission();
+    if (permission === 'granted' && settings.backgroundPush) {
+      schedulePushSync(true);
+    }
     render();
     if (permission === 'granted') {
-      showToast('Notifications enabled');
+      showToast('Notifications & background push enabled');
     }
   });
 
@@ -1409,6 +1585,7 @@ function bindEvents(): void {
     });
   };
 
+  bindSwitch('sw-bgpush', 'backgroundPush', false);
   bindSwitch('sw-align', 'alignToClock', true);
   bindSwitch('sw-quiet', 'quietHoursEnabled', false);
   bindSwitch('sw-require-int', 'requireInteraction', false);
@@ -1487,16 +1664,58 @@ window.addEventListener('appinstalled', () => {
 async function registerServiceWorker(): Promise<void> {
   if (!('serviceWorker' in navigator)) return;
 
-  navigator.serviceWorker.addEventListener('message', (event: MessageEvent<{ type: string; action?: string }>) => {
-    if (event.data?.type === 'NOTIFICATION_ACTION') {
-      if (event.data.action === 'pause' && timer.running) {
-        pauseTimer();
-        showToast('Paused from notification');
-      } else if (event.data.action === 'snooze') {
-        snoozeOneMinute();
+  navigator.serviceWorker.addEventListener(
+    'message',
+    (
+      event: MessageEvent<{
+        type: string;
+        action?: string;
+        payload?: {
+          type?: 'chime' | 'test';
+          count?: number;
+          body?: string;
+          nextFireAt?: number | null;
+          durationMs?: number;
+          sessionComplete?: boolean;
+        };
+      }>
+    ) => {
+      if (event.data?.type === 'NOTIFICATION_ACTION') {
+        if (event.data.action === 'pause' && timer.running) {
+          pauseTimer();
+          showToast('Paused from notification');
+        } else if (event.data.action === 'snooze') {
+          snoozeOneMinute();
+        }
+        return;
+      }
+
+      if (event.data?.type === 'PUSH_CHIME' && event.data.payload) {
+        const p = event.data.payload;
+        if (p.type === 'test') {
+          triggerDialPulse();
+          showToast('Background push received!');
+          return;
+        }
+        void fireChime({
+          fromPush: true,
+          pushCount: p.count,
+          pushBody: p.body,
+        });
+        if (p.sessionComplete) {
+          stopTimer(false);
+          showToast('Session complete', 4000);
+        } else if (typeof p.nextFireAt === 'number' && p.nextFireAt > Date.now()) {
+          timer.nextFireAt = p.nextFireAt;
+          if (typeof p.durationMs === 'number' && p.durationMs > 0) {
+            timer.currentDurationMs = p.durationMs;
+          }
+          saveTimerSnapshot(timer);
+          updateDialDOM(Date.now());
+        }
       }
     }
-  });
+  );
 
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (pendingUpdateWorker) {
@@ -1574,4 +1793,5 @@ if (timer.running && timer.nextFireAt !== null) {
   startAnimationLoop();
   syncWakeLock();
   syncKeepAliveAudio();
+  schedulePushSync(false);
 }
