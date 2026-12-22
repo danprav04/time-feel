@@ -107,6 +107,60 @@ self.addEventListener('message', (event) => {
   }
 });
 
+function notifyClientsAndCheckAudio(clients, payload, timeoutMs = 650) {
+  if (clients.length === 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let pending = clients.length;
+    const ports = [];
+
+    const finalize = (suppressOsSound) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const port of ports) {
+        try {
+          port.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      resolve(suppressOsSound);
+    };
+
+    const timer = setTimeout(() => finalize(false), timeoutMs);
+
+    const onReply = (suppressOsSound) => {
+      if (settled) return;
+      if (suppressOsSound) {
+        finalize(true);
+        return;
+      }
+      pending -= 1;
+      if (pending <= 0) {
+        finalize(false);
+      }
+    };
+
+    for (const client of clients) {
+      try {
+        const channel = new MessageChannel();
+        ports.push(channel.port1);
+        channel.port1.onmessage = (msgEvent) => {
+          const data = msgEvent && msgEvent.data;
+          onReply(Boolean(data && data.suppressOsSound));
+        };
+        channel.port1.onmessageerror = () => onReply(false);
+        client.postMessage({ type: 'PUSH_CHIME', payload }, [channel.port2]);
+      } catch {
+        onReply(false);
+      }
+    }
+  });
+}
+
 // Background Web Push delivery — works even when tab is closed or phone screen is locked
 self.addEventListener('push', (event) => {
   let payload = {
@@ -140,13 +194,17 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     (async () => {
       const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      // Only treat the app as actively open when a window is actually focused AND visible.
-      // Background/covered/minimized windows still need an audible OS notification.
-      const hasFocusedClient = clients.some((c) => c.focused && c.visibilityState === 'visible');
 
-      // Forward to open windows so they play custom Web Audio + update countdown dial & log
-      for (const client of clients) {
-        client.postMessage({ type: 'PUSH_CHIME', payload });
+      // Always call showNotification (required by Safari iOS & Chrome push policy).
+      // Ask open windows (focused or background) if they played the selected custom Web Audio chime
+      // so the OS notification stays silent instead of playing the default phone sound over it.
+      let silent = Boolean(payload.silentInBackground);
+      if (silent) {
+        for (const client of clients) {
+          client.postMessage({ type: 'PUSH_CHIME', payload });
+        }
+      } else if (clients.length > 0) {
+        silent = await notifyClientsAndCheckAudio(clients, payload, 650);
       }
 
       // Close any previous chime notification so the new chime always pops up and rings
@@ -169,10 +227,6 @@ self.addEventListener('push', (event) => {
         }
       }
 
-      // Always call showNotification (required by Safari iOS & Chrome push policy).
-      // Only silence the OS sound when the user is actively focused on the app (so custom
-      // Web Audio plays cleanly without double-sounding), unless explicitly muted/banner-only.
-      const silent = hasFocusedClient ? true : Boolean(payload.silentInBackground);
       const baseOptions = {
         body: payload.body,
         icon: './icon-192.png',
@@ -191,8 +245,9 @@ self.addEventListener('push', (event) => {
         ],
       };
 
+      // Chrome rejects notifications that set both `silent: true` and `vibrate`.
       const vib = payload.vibration && payload.vibration !== 'off' ? VIBRATION_PATTERNS[payload.vibration] : null;
-      if (vib && !hasFocusedClient) {
+      if (vib && !silent) {
         richOptions.vibrate = vib;
       }
 

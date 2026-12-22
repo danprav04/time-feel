@@ -123,7 +123,8 @@ export async function dispatchSystemNotification(opts: DispatchOptions): Promise
     ],
   };
 
-  if (opts.vibration !== 'off') {
+  // Chrome rejects notifications that set both `silent: true` and `vibrate`.
+  if (!opts.silent && opts.vibration !== 'off') {
     extendedOptions.vibrate = VIBRATION_PATTERNS[opts.vibration];
   }
 

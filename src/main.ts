@@ -87,6 +87,8 @@ let rafId: number | null = null;
 let pendingUpdateWorker: ServiceWorker | null = null;
 let pushSyncTimer: number | null = null;
 let lastHandledChimeKey = '';
+const chimeSuppressOsByKey = new Map<string, Promise<boolean>>();
+let lastTestCustomPlayedAt = 0;
 
 type PushStatus = 'unsupported' | 'disabled' | 'needs_permission' | 'idle' | 'syncing' | 'active' | 'error';
 let pushStatus: PushStatus = isPushSupported()
@@ -396,7 +398,7 @@ async function playConfiguredSound(overrideForce = false): Promise<void> {
   });
 }
 
-async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCount?: number; pushBody?: string } = {}): Promise<void> {
+async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCount?: number; pushBody?: string } = {}): Promise<boolean> {
   const now = new Date();
   const isTest = options.isTest === true;
   const fromPush = options.fromPush === true;
@@ -405,16 +407,17 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
   const count = isTest
     ? timer.chimeCount + 1
     : fromPush && typeof options.pushCount === 'number'
-      ? Math.max(timer.chimeCount + 1, options.pushCount)
+      ? options.pushCount
       : timer.chimeCount + 1;
 
-  // Deduplicate when both local dial and arriving Web Push fire for the same chime count
+  // Deduplicate when both local dial and arriving Web Push fire for the same chime count.
+  // Return the original playback result so the Service Worker still knows whether to silence the OS sound.
+  const chimeKey = `chime-${count}`;
   if (!isTest) {
-    const key = `chime-${count}`;
-    if (lastHandledChimeKey === key) {
-      return;
+    if (lastHandledChimeKey === chimeKey || (fromPush && count <= timer.chimeCount)) {
+      return (await chimeSuppressOsByKey.get(chimeKey)) ?? false;
     }
-    lastHandledChimeKey = key;
+    lastHandledChimeKey = chimeKey;
   }
 
   const elapsedMs = timer.startedAt ? now.getTime() - timer.startedAt : 0;
@@ -424,7 +427,7 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
     : options.pushBody || buildNotificationBody(settings, count, elapsedMs, now);
 
   if (!isTest) {
-    timer.chimeCount = count;
+    timer.chimeCount = Math.max(timer.chimeCount, count);
     saveTimerSnapshot(timer);
     const entry: ChimeLogEntry = {
       id: `${now.getTime()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -443,7 +446,10 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
 
   if (quiet) {
     showToast('Chime skipped — quiet hours active');
-    return;
+    if (!isTest) {
+      chimeSuppressOsByKey.set(chimeKey, Promise.resolve(true));
+    }
+    return true;
   }
 
   triggerDialPulse();
@@ -451,25 +457,36 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
   flashDocumentTitle(title);
 
   // Audio playback
-  const isActivelyFocused = document.visibilityState === 'visible' && document.hasFocus();
   const shouldPlayCustomAudio =
     !settings.muted &&
     (settings.deliveryMode === 'custom_silent' || settings.deliveryMode === 'sound_only');
-  let customAudioPlayed = false;
-  if (shouldPlayCustomAudio) {
-    customAudioPlayed = await audioEngine.play({
-      soundId: settings.soundId,
-      volume: settings.volume,
-      pitch: settings.pitch,
-      repeatCount: settings.repeatCount,
-    });
-    if (customAudioPlayed) {
-      triggerWavePulse(settings.repeatCount > 1 ? 1900 : 1200);
+  const playbackPromise = shouldPlayCustomAudio
+    ? audioEngine.play({
+        soundId: settings.soundId,
+        volume: settings.volume,
+        pitch: settings.pitch,
+        repeatCount: settings.repeatCount,
+      })
+    : Promise.resolve(false);
+
+  if (!isTest) {
+    chimeSuppressOsByKey.set(chimeKey, playbackPromise);
+    if (chimeSuppressOsByKey.size > 16) {
+      const oldest = chimeSuppressOsByKey.keys().next().value;
+      if (oldest !== undefined) chimeSuppressOsByKey.delete(oldest);
     }
+  }
+
+  const customAudioPlayed = await playbackPromise;
+  if (customAudioPlayed) {
+    triggerWavePulse(settings.repeatCount > 1 ? 1900 : 1200);
   }
 
   // Test button sends a real end-to-end Worker Web Push test when Background Push is active
   if (isTest && settings.backgroundPush && isPushSupported() && permission === 'granted' && settings.deliveryMode !== 'sound_only') {
+    if (customAudioPlayed) {
+      lastTestCustomPlayedAt = Date.now();
+    }
     const res = await sendServerTestPush(settings, count);
     if (res.ok) {
       pushStatus = 'active';
@@ -485,17 +502,18 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
         });
       }
       showToast('Test chime & background push sent!');
-      return;
+      return customAudioPlayed;
     }
+    lastTestCustomPlayedAt = 0;
     // Fall back to local notification if server push unavailable
   }
 
   // Always guarantee an audible alert:
-  // If Web Audio couldn't play (suspended/blocked) OR the user is unfocused/away, let the OS ring!
+  // Only fall back to the OS default sound if custom Web Audio couldn't play (or os_default is selected).
   const needsAudibleFallback =
     !settings.muted &&
     settings.deliveryMode !== 'banner_only' &&
-    (!customAudioPlayed || !isActivelyFocused);
+    !customAudioPlayed;
 
   const shouldShowLocalBanner =
     settings.deliveryMode !== 'sound_only' &&
@@ -506,7 +524,7 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
     const osSilent =
       settings.muted ||
       settings.deliveryMode === 'banner_only' ||
-      (settings.deliveryMode === 'custom_silent' && customAudioPlayed && isActivelyFocused);
+      (settings.deliveryMode === 'custom_silent' && customAudioPlayed);
     await dispatchSystemNotification({
       title,
       body,
@@ -517,12 +535,14 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
     });
   } else if (shouldShowLocalBanner && isTest && permission !== 'granted') {
     showToast('Sound played · Enable notifications for OS banners');
-    return;
+    return customAudioPlayed;
   }
 
   if (isTest) {
     showToast(`Test chime sent (${settings.soundId === 'custom' ? customAudioMeta?.name ?? 'Custom' : SOUND_CATALOG.find((s) => s.id === settings.soundId)?.label})`);
   }
+
+  return customAudioPlayed;
 }
 
 function handleTimerTick(now: number): void {
@@ -613,7 +633,10 @@ function pauseTimer(): void {
 
 function stopTimer(resetCount = false): void {
   const baseMs = getBaseIntervalMs(settings);
-  if (resetCount) lastHandledChimeKey = '';
+  if (resetCount) {
+    lastHandledChimeKey = '';
+    chimeSuppressOsByKey.clear();
+  }
   timer = {
     running: false,
     startedAt: null,
@@ -1153,7 +1176,7 @@ function render(): void {
               <option value="sound_only"${settings.deliveryMode === 'sound_only' ? ' selected' : ''}>Custom Sound Only (No Banner)</option>
               <option value="banner_only"${settings.deliveryMode === 'banner_only' ? ' selected' : ''}>Banner Only (Silent)</option>
             </select>
-            <span class="field-hint">Browsers don't let custom audio files play inside OS notification popups directly, so silent banner + Web Audio gives the cleanest custom chime.</span>
+            <span class="field-hint">Custom chimes play via Web Audio while Time Feel is open (including background tabs when audio isn't suspended). When closed or screen-locked, browsers don't let PWAs override OS notification sounds, so Web Push falls back to your phone's default sound.</span>
           </div>
 
           <div class="field-group">
@@ -1720,18 +1743,30 @@ async function registerServiceWorker(): Promise<void> {
 
       if (event.data?.type === 'PUSH_CHIME' && event.data.payload) {
         const p = event.data.payload;
+        const replyPort = event.ports?.[0];
         if (p.type === 'test') {
           triggerDialPulse();
           showToast('Background push received!');
+          if (replyPort) {
+            const alreadyPlayed =
+              settings.deliveryMode === 'custom_silent' &&
+              !settings.muted &&
+              Date.now() - lastTestCustomPlayedAt < 15_000;
+            if (alreadyPlayed) lastTestCustomPlayedAt = 0;
+            replyPort.postMessage({ suppressOsSound: alreadyPlayed });
+          }
           return;
         }
         // Always start/sync the next countdown immediately without waiting for user input
         if (p.sessionComplete) {
-          void fireChime({
+          const playedPromise = fireChime({
             fromPush: true,
             pushCount: p.count,
             pushBody: p.body,
           });
+          if (replyPort) {
+            void playedPromise.then((suppressOsSound) => replyPort.postMessage({ suppressOsSound }));
+          }
           stopTimer(false);
           showToast('Session complete', 4000);
         } else {
@@ -1747,11 +1782,14 @@ async function registerServiceWorker(): Promise<void> {
             saveTimerSnapshot(timer);
             updateDialDOM(Date.now());
           }
-          void fireChime({
+          const playedPromise = fireChime({
             fromPush: true,
             pushCount: p.count,
             pushBody: p.body,
           });
+          if (replyPort) {
+            void playedPromise.then((suppressOsSound) => replyPort.postMessage({ suppressOsSound }));
+          }
         }
       }
     }
