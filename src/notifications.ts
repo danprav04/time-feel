@@ -116,16 +116,19 @@ export async function dispatchSystemNotification(opts: DispatchOptions): Promise
     actions?: Array<{ action: string; title: string }>;
   } = {
     ...baseOptions,
-    renotify: true,
     actions: [
       { action: 'snooze', title: '+1m Snooze' },
       { action: 'pause', title: 'Pause' },
     ],
   };
 
-  // Chrome rejects notifications that set both `silent: true` and `vibrate`.
-  if (!opts.silent && opts.vibration !== 'off') {
-    extendedOptions.vibrate = VIBRATION_PATTERNS[opts.vibration];
+  // Chrome rejects notifications that set both `silent: true` and `vibrate`,
+  // and combining `renotify: true` with `silent: true` can misbehave on Android.
+  if (!opts.silent) {
+    extendedOptions.renotify = true;
+    if (opts.vibration !== 'off') {
+      extendedOptions.vibrate = VIBRATION_PATTERNS[opts.vibration];
+    }
   }
 
   // Prefer Service Worker notifications (required on Android Chrome, supports actions & background)

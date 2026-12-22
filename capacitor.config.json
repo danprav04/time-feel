@@ -1,0 +1,15 @@
+{
+  "appId": "me.danprav.timefeel",
+  "appName": "Time Feel",
+  "webDir": "dist",
+  "backgroundColor": "#08090a",
+  "android": {
+    "backgroundColor": "#08090a"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_time_feel",
+      "iconColor": "#6366F1"
+    }
+  }
+}

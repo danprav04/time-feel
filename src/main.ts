@@ -10,6 +10,16 @@ import {
 } from './constants';
 import { icons } from './icons';
 import {
+  getEarliestPendingNativeChime,
+  getNativeNotificationPermission,
+  initNativeNotifications,
+  isNativeAndroid,
+  requestNativeNotificationPermission,
+  sendNativeTestNotification,
+  syncNativeSchedule,
+  type NativeNotificationExtra,
+} from './native-notifications';
+import {
   buildNotificationBody,
   dispatchSystemNotification,
   formatClockTime,
@@ -71,11 +81,12 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 // Application state
+const nativeAndroid = isNativeAndroid();
 let settings: AppSettings = loadSettings();
 let customPresets: Preset[] = loadCustomPresets();
 let logEntries: ChimeLogEntry[] = loadLog();
 let customAudioMeta: CustomAudioMeta | null = null;
-let permission: PermState = getNotificationPermission();
+let permission: PermState = nativeAndroid ? 'default' : getNotificationPermission();
 let installPrompt: BeforeInstallPromptEvent | null = null;
 let wakeLockSentinel: WakeLockSentinel | null = null;
 let savePresetOpen = false;
@@ -91,13 +102,15 @@ const chimeSuppressOsByKey = new Map<string, Promise<boolean>>();
 let lastTestCustomPlayedAt = 0;
 
 type PushStatus = 'unsupported' | 'disabled' | 'needs_permission' | 'idle' | 'syncing' | 'active' | 'error';
-let pushStatus: PushStatus = isPushSupported()
-  ? settings.backgroundPush
-    ? permission === 'granted'
-      ? 'idle'
-      : 'needs_permission'
-    : 'disabled'
-  : 'unsupported';
+let pushStatus: PushStatus = nativeAndroid
+  ? 'needs_permission'
+  : isPushSupported()
+    ? settings.backgroundPush
+      ? permission === 'granted'
+        ? 'idle'
+        : 'needs_permission'
+      : 'disabled'
+    : 'unsupported';
 
 // Timer state (persisted so reopening resumes smoothly)
 const initialSnap = loadTimerSnapshot();
@@ -225,6 +238,27 @@ function updatePushBadgeDOM(): void {
 }
 
 function getPushStatusCopy(): { text: string; tone: string } {
+  if (nativeAndroid) {
+    if (settings.deliveryMode === 'sound_only') {
+      return { text: 'Native alarms off in Sound Only mode (app must stay open)', tone: 'muted' };
+    }
+    if (permission !== 'granted') {
+      return { text: 'Enable notifications for locked-screen chime sounds', tone: 'warn' };
+    }
+    if (pushStatus === 'syncing') {
+      return { text: 'Updating Android notification schedule…', tone: 'syncing' };
+    }
+    if (pushStatus === 'error') {
+      return { text: 'Could not schedule Android alarms — check permissions', tone: 'warn' };
+    }
+    if (settings.soundId === 'custom') {
+      return { text: 'Android alarms active · custom audio uses Singing Bowl when locked', tone: 'ok' };
+    }
+    if (timer.running) {
+      return { text: 'Android alarms active · selected sound rings when closed or locked', tone: 'ok' };
+    }
+    return { text: 'Android sound channels ready · rings even when closed or locked', tone: 'ok' };
+  }
   if (!isPushSupported()) {
     return { text: 'Local background timer only (Web Push unsupported)', tone: 'muted' };
   }
@@ -252,8 +286,13 @@ function getPushStatusCopy(): { text: string; tone: string } {
   return { text: 'Background push armed · starts with timer', tone: 'muted' };
 }
 
+function isUsingNativeAlarms(): boolean {
+  return nativeAndroid && settings.deliveryMode !== 'sound_only';
+}
+
 function isUsingBackgroundPush(): boolean {
   return (
+    !nativeAndroid &&
     settings.backgroundPush &&
     isPushSupported() &&
     permission === 'granted' &&
@@ -263,6 +302,43 @@ function isUsingBackgroundPush(): boolean {
 }
 
 function schedulePushSync(immediate = false): void {
+  if (nativeAndroid) {
+    if (pushSyncTimer !== null) {
+      window.clearTimeout(pushSyncTimer);
+      pushSyncTimer = null;
+    }
+    const runNative = async () => {
+      if (settings.deliveryMode === 'sound_only') {
+        await syncNativeSchedule({ ...timer, running: false, nextFireAt: null }, settings);
+        pushStatus = 'disabled';
+        updatePushBadgeDOM();
+        return;
+      }
+      if (permission !== 'granted') {
+        pushStatus = 'needs_permission';
+        updatePushBadgeDOM();
+        return;
+      }
+      pushStatus = 'syncing';
+      updatePushBadgeDOM();
+      const res = await syncNativeSchedule(timer, settings);
+      pushStatus = res.ok ? 'active' : 'error';
+      if (res.ok && res.exactWarning && timer.running) {
+        showToast('Allow "Alarms & reminders" in Android settings for exact timing', 4000);
+      }
+      updatePushBadgeDOM();
+    };
+    if (immediate) {
+      void runNative();
+    } else {
+      pushSyncTimer = window.setTimeout(() => {
+        pushSyncTimer = null;
+        void runNative();
+      }, 250);
+    }
+    return;
+  }
+
   if (!isPushSupported()) {
     pushStatus = 'unsupported';
     updatePushBadgeDOM();
@@ -348,7 +424,9 @@ function updateSettings(patch: Partial<AppSettings>, options?: { reRender?: bool
     saveTimerSnapshot(timer);
   }
 
-  if (prevBgPush && !settings.backgroundPush) {
+  if (nativeAndroid) {
+    schedulePushSync(false);
+  } else if (prevBgPush && !settings.backgroundPush) {
     void disableBackgroundPush();
     pushStatus = 'disabled';
   } else if (settings.backgroundPush && (timer.running || prevBgPush !== settings.backgroundPush)) {
@@ -456,6 +534,26 @@ async function fireChime(options: { isTest?: boolean; fromPush?: boolean; pushCo
   triggerVibration(settings.vibration);
   flashDocumentTitle(title);
 
+  // Native Android test fires through the real Notification Channel so the user hears
+  // the exact sound that will play when Time Feel is closed or the screen is locked.
+  if (isTest && nativeAndroid && settings.deliveryMode !== 'sound_only' && permission === 'granted') {
+    const sent = await sendNativeTestNotification(settings, title, body);
+    if (sent) {
+      showToast(
+        `Test notification sent (${
+          settings.muted || settings.deliveryMode === 'banner_only'
+            ? 'Silent'
+            : settings.deliveryMode === 'os_default'
+              ? 'Default Phone Sound'
+              : settings.soundId === 'custom'
+                ? 'Singing Bowl fallback'
+                : SOUND_CATALOG.find((s) => s.id === settings.soundId)?.label
+        })`
+      );
+      return true;
+    }
+  }
+
   // Audio playback
   const shouldPlayCustomAudio =
     !settings.muted &&
@@ -549,6 +647,16 @@ function handleTimerTick(now: number): void {
   if (!timer.running || timer.nextFireAt === null) return;
 
   if (now >= timer.nextFireAt) {
+    // On native Android (outside Sound Only mode), scheduled AlarmManager notifications
+    // are the single source of truth so sounds never double-fire in foreground vs background.
+    if (isUsingNativeAlarms()) {
+      if (now >= timer.nextFireAt + 4000) {
+        void reconcileNativeTimerState();
+      }
+      updateDocumentTitle();
+      return;
+    }
+
     const upcomingCount = timer.chimeCount + 1;
     const isLast = checkSessionLimitReached(settings, upcomingCount, timer.startedAt, now);
 
@@ -573,12 +681,16 @@ function handleTimerTick(now: number): void {
   }
 }
 
+async function requestPerm(): Promise<PermState> {
+  return nativeAndroid ? requestNativeNotificationPermission() : requestNotificationPermission();
+}
+
 async function startTimer(): Promise<void> {
   await audioEngine.unlock();
 
   // Prompt gracefully on first start if user hasn't decided notification permission yet
   if (permission === 'default' && settings.deliveryMode !== 'sound_only') {
-    permission = await requestNotificationPermission();
+    permission = await requestPerm();
   }
 
   const now = Date.now();
@@ -866,7 +978,11 @@ function renderNoticeBar(): string {
       <div class="notice-bar danger">
         <div class="notice-bar-copy">
           ${icons.bellOff(15)}
-          <span><strong>Notifications blocked:</strong> Allow notifications for this site in your browser settings to show OS banners.</span>
+          <span><strong>Notifications blocked:</strong> ${
+            nativeAndroid
+              ? 'Allow notifications for Time Feel in Android Settings so your chime sound can ring.'
+              : 'Allow notifications for this site in your browser settings to show OS banners.'
+          }</span>
         </div>
       </div>`;
   }
@@ -875,7 +991,11 @@ function renderNoticeBar(): string {
       <div class="notice-bar">
         <div class="notice-bar-copy">
           ${icons.bell(15)}
-          <span><strong>Enable notifications</strong> so Time Feel can alert you even when this tab is in the background.</span>
+          <span><strong>Enable notifications</strong> ${
+            nativeAndroid
+              ? 'so Time Feel can ring your chosen chime sound even when closed or locked.'
+              : 'so Time Feel can alert you even when this tab is in the background.'
+          }</span>
         </div>
         <button type="button" class="btn btn-primary btn-sm" id="btn-enable-notif">Enable</button>
       </div>`;
@@ -1176,7 +1296,11 @@ function render(): void {
               <option value="sound_only"${settings.deliveryMode === 'sound_only' ? ' selected' : ''}>Custom Sound Only (No Banner)</option>
               <option value="banner_only"${settings.deliveryMode === 'banner_only' ? ' selected' : ''}>Banner Only (Silent)</option>
             </select>
-            <span class="field-hint">Custom chimes play via Web Audio while Time Feel is open (including background tabs when audio isn't suspended). When closed or screen-locked, browsers don't let PWAs override OS notification sounds, so Web Push falls back to your phone's default sound.</span>
+            <span class="field-hint">${
+              nativeAndroid
+                ? 'All 7 built-in tones use native Android notification channels and play even when Time Feel is closed or your screen is locked. Uploaded custom audio plays in Preview / Sound Only mode (falls back to Singing Bowl when locked).'
+                : "Custom chimes play via Web Audio while Time Feel is open (including background tabs when audio isn't suspended). When closed or screen-locked, browsers don't let PWAs override OS notification sounds, so Web Push falls back to your phone's default sound."
+            }</span>
           </div>
 
           <div class="field-group">
@@ -1280,7 +1404,11 @@ function render(): void {
           </div>
 
           <div class="toggle-list">
-            ${renderSwitch('sw-bgpush', settings.backgroundPush, 'Background push (when closed)', 'Encrypted Web Push wakes your device even when closed or locked')}
+            ${
+              nativeAndroid
+                ? ''
+                : renderSwitch('sw-bgpush', settings.backgroundPush, 'Background push (when closed)', 'Encrypted Web Push wakes your device even when closed or locked')
+            }
             ${renderSwitch('sw-align', settings.alignToClock, 'Align to clock', 'Chime cleanly on :00, :15, :30, :45 boundaries')}
             ${renderSwitch('sw-quiet', settings.quietHoursEnabled, 'Quiet hours', 'Skip chimes automatically during a time window')}
             ${
@@ -1304,7 +1432,11 @@ function render(): void {
       <section class="card log-card" id="log-card-root" aria-label="Recent chimes log"></section>
 
       <footer class="footer-note">
-        <div>Works offline as an installed PWA. With Background Push active, scheduled chimes arrive even when the tab is closed or your phone is locked.</div>
+        <div>${
+          nativeAndroid
+            ? 'Native Android build: scheduled chimes use exact local alarms and per-tone Notification Channels — works offline, closed, or locked.'
+            : 'Works offline as an installed PWA. With Background Push active, scheduled chimes arrive even when the tab is closed or your phone is locked.'
+        }</div>
         <div class="footer-shortcuts hide-mobile">
           <span class="footer-shortcut"><kbd class="kbd">Space</kbd> Start/Pause</span>
           <span class="footer-shortcut"><kbd class="kbd">T</kbd> Test</span>
@@ -1332,13 +1464,13 @@ function render(): void {
 
 function bindEvents(): void {
   document.getElementById('btn-enable-notif')?.addEventListener('click', async () => {
-    permission = await requestNotificationPermission();
-    if (permission === 'granted' && settings.backgroundPush) {
+    permission = await requestPerm();
+    if (permission === 'granted' && (nativeAndroid || settings.backgroundPush)) {
       schedulePushSync(true);
     }
     render();
     if (permission === 'granted') {
-      showToast('Notifications & background push enabled');
+      showToast(nativeAndroid ? 'Notifications & Android sound channels enabled' : 'Notifications & background push enabled');
     }
   });
 
@@ -1348,12 +1480,15 @@ function bindEvents(): void {
       return;
     }
     if (permission === 'default') {
-      permission = await requestNotificationPermission();
+      permission = await requestPerm();
+      if (permission === 'granted' && (nativeAndroid || settings.backgroundPush)) {
+        schedulePushSync(true);
+      }
       render();
     } else if (permission === 'granted') {
       await fireChime({ isTest: true });
     } else if (permission === 'denied') {
-      showToast('Enable notifications in your browser site settings');
+      showToast(nativeAndroid ? 'Enable notifications for Time Feel in Android Settings' : 'Enable notifications in your browser site settings');
     }
   });
 
@@ -1384,7 +1519,7 @@ function bindEvents(): void {
   document.getElementById('btn-test')?.addEventListener('click', async () => {
     await audioEngine.unlock();
     if (permission === 'default' && settings.deliveryMode !== 'sound_only') {
-      permission = await requestNotificationPermission();
+      permission = await requestPerm();
       render();
     }
     await fireChime({ isTest: true });
@@ -1691,6 +1826,18 @@ window.addEventListener('keydown', (e) => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     void syncWakeLock();
+    if (nativeAndroid) {
+      void getNativeNotificationPermission().then((p) => {
+        if (p !== permission) {
+          permission = p;
+          render();
+        }
+      });
+      if (timer.running) {
+        void reconcileNativeTimerState();
+      }
+      return;
+    }
     if (timer.running) {
       handleTimerTick(Date.now());
       updateDialDOM(Date.now());
@@ -1868,6 +2015,107 @@ const unlockOnce = () => {
 window.addEventListener('pointerdown', unlockOnce, { passive: true });
 window.addEventListener('keydown', unlockOnce, { passive: true });
 
+async function reconcileNativeTimerState(): Promise<void> {
+  if (!nativeAndroid || !timer.running) return;
+  const earliest = await getEarliestPendingNativeChime();
+  const now = Date.now();
+  if (earliest && typeof earliest.fireAt === 'number' && earliest.fireAt > now) {
+    timer.nextFireAt = earliest.fireAt;
+    if (typeof earliest.durationMs === 'number' && earliest.durationMs > 0) {
+      timer.currentDurationMs = earliest.durationMs;
+    }
+    if (typeof earliest.count === 'number' && earliest.count > 1) {
+      timer.chimeCount = Math.max(timer.chimeCount, earliest.count - 1);
+    }
+    saveTimerSnapshot(timer);
+    updateDialDOM(now);
+  } else if (timer.nextFireAt !== null && timer.nextFireAt < now - 1000) {
+    const next = computeNextFire(settings, now);
+    timer.nextFireAt = next.nextFireAt;
+    timer.currentDurationMs = next.durationMs;
+    saveTimerSnapshot(timer);
+    updateDialDOM(now);
+  }
+  schedulePushSync(true);
+}
+
+function handleNativeNotificationReceived(extra: NativeNotificationExtra): void {
+  if (extra.type === 'test') {
+    triggerDialPulse();
+    flashDocumentTitle(extra.title || settings.notificationTitle || 'Time Check');
+    return;
+  }
+
+  const now = Date.now();
+  const count = typeof extra.count === 'number' ? extra.count : timer.chimeCount + 1;
+  const chimeKey = `chime-${count}`;
+  if (lastHandledChimeKey === chimeKey) {
+    return;
+  }
+  lastHandledChimeKey = chimeKey;
+
+  const title = extra.title || (settings.notificationTitle || 'Time Check').trim();
+  const body = extra.body || buildNotificationBody(settings, count, timer.startedAt ? now - timer.startedAt : 0, new Date(now));
+
+  timer.chimeCount = Math.max(timer.chimeCount, count);
+  const entry: ChimeLogEntry = {
+    id: `${now}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: now,
+    title,
+    body,
+    intervalLabel: extra.intervalLabel || formatIntervalLabel(settings),
+    count,
+  };
+  logEntries = [entry, ...logEntries].slice(0, 60);
+  saveLog(logEntries);
+  triggerDialPulse();
+  flashDocumentTitle(title);
+  renderLogSection();
+
+  if (extra.sessionComplete) {
+    stopTimer(false);
+    showToast(`Session complete · ${count} chime(s)`, 4000);
+    return;
+  }
+
+  if (typeof extra.nextFireAt === 'number' && extra.nextFireAt > now) {
+    timer.nextFireAt = extra.nextFireAt;
+    if (typeof extra.durationMs === 'number' && extra.durationMs > 0) {
+      timer.currentDurationMs = extra.durationMs;
+    }
+    saveTimerSnapshot(timer);
+    updateDialDOM(now);
+  } else if (timer.running) {
+    // End of rolling batch reached while app is open — queue the next 48 chimes
+    const next = computeNextFire(settings, now);
+    timer.nextFireAt = next.nextFireAt;
+    timer.currentDurationMs = next.durationMs;
+    saveTimerSnapshot(timer);
+    updateDialDOM(now);
+    schedulePushSync(true);
+  }
+}
+
+async function bootNativeAndroid(): Promise<void> {
+  await initNativeNotifications({
+    onReceived: handleNativeNotificationReceived,
+    onAction: (actionId) => {
+      if (actionId === 'pause' && timer.running) {
+        pauseTimer();
+        showToast('Paused from notification');
+      } else if (actionId === 'snooze') {
+        snoozeOneMinute();
+      }
+    },
+  });
+  permission = await getNativeNotificationPermission();
+  pushStatus = permission === 'granted' ? (settings.deliveryMode === 'sound_only' ? 'disabled' : 'active') : 'needs_permission';
+  render();
+  if (timer.running) {
+    await reconcileNativeTimerState();
+  }
+}
+
 // Boot
 applyAccent(settings.accent);
 render();
@@ -1875,7 +2123,11 @@ void getCustomAudioMeta().then((meta) => {
   customAudioMeta = meta;
   if (meta) render();
 });
-void registerServiceWorker();
+if (nativeAndroid) {
+  void bootNativeAndroid();
+} else {
+  void registerServiceWorker();
+}
 handleLaunchParams();
 
 // Keep dial running if restored from a fresh snapshot
@@ -1884,5 +2136,7 @@ if (timer.running && timer.nextFireAt !== null) {
   startAnimationLoop();
   syncWakeLock();
   syncKeepAliveAudio();
-  schedulePushSync(false);
+  if (!nativeAndroid) {
+    schedulePushSync(false);
+  }
 }

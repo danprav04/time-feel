@@ -238,17 +238,20 @@ self.addEventListener('push', (event) => {
 
       const richOptions = {
         ...baseOptions,
-        renotify: true,
         actions: [
           { action: 'snooze', title: '+1m Snooze' },
           { action: 'pause', title: 'Pause' },
         ],
       };
 
-      // Chrome rejects notifications that set both `silent: true` and `vibrate`.
-      const vib = payload.vibration && payload.vibration !== 'off' ? VIBRATION_PATTERNS[payload.vibration] : null;
-      if (vib && !silent) {
-        richOptions.vibrate = vib;
+      // Chrome rejects notifications that set both `silent: true` and `vibrate`,
+      // and combining `renotify: true` with `silent: true` can misbehave on Android.
+      if (!silent) {
+        richOptions.renotify = true;
+        const vib = payload.vibration && payload.vibration !== 'off' ? VIBRATION_PATTERNS[payload.vibration] : null;
+        if (vib) {
+          richOptions.vibrate = vib;
+        }
       }
 
       try {
