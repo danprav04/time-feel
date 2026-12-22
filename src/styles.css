@@ -178,6 +178,7 @@ button {
   font-size: 13px;
   font-weight: 500;
   letter-spacing: -0.005em;
+  text-decoration: none;
   transition:
     transform 80ms var(--ease),
     background-color 120ms var(--ease),

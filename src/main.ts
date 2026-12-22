@@ -74,11 +74,8 @@ const DIAL_RADIUS = 104;
 const DIAL_CIRCUMFERENCE = 2 * Math.PI * DIAL_RADIUS;
 const DEFAULT_DOC_TITLE = 'Time Feel — Interval Chime';
 const MAX_CUSTOM_AUDIO_BYTES = 5 * 1024 * 1024;
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt(): Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
-}
+const ANDROID_APK_URL =
+  'https://github.com/danprav04/time-feel/releases/download/v1.0.0/time-feel-v1.0.0.apk';
 
 // Application state
 const nativeAndroid = isNativeAndroid();
@@ -87,7 +84,6 @@ let customPresets: Preset[] = loadCustomPresets();
 let logEntries: ChimeLogEntry[] = loadLog();
 let customAudioMeta: CustomAudioMeta | null = null;
 let permission: PermState = nativeAndroid ? 'default' : getNotificationPermission();
-let installPrompt: BeforeInstallPromptEvent | null = null;
 let wakeLockSentinel: WakeLockSentinel | null = null;
 let savePresetOpen = false;
 let logExpanded = logEntries.length > 0;
@@ -1046,9 +1042,9 @@ function render(): void {
 
         <div class="topbar-actions">
           ${
-            installPrompt
-              ? `<button type="button" class="btn btn-sm" id="btn-install">${icons.download(14)}<span>Install</span></button>`
-              : ''
+            nativeAndroid
+              ? ''
+              : `<a class="btn btn-sm" id="btn-download-apk" href="${ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer" download="time-feel-v1.0.0.apk">${icons.download(14)}<span>Android APK</span></a>`
           }
           <button
             type="button"
@@ -1299,7 +1295,7 @@ function render(): void {
             <span class="field-hint">${
               nativeAndroid
                 ? 'All 7 built-in tones use native Android notification channels and play even when Time Feel is closed or your screen is locked. Uploaded custom audio plays in Preview / Sound Only mode (falls back to Singing Bowl when locked).'
-                : "Custom chimes play via Web Audio while Time Feel is open (including background tabs when audio isn't suspended). When closed or screen-locked, browsers don't let PWAs override OS notification sounds, so Web Push falls back to your phone's default sound."
+                : `Custom chimes play via Web Audio while Time Feel is open. For custom sounds when closed or screen-locked on Android, download the <a href="${ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-bright)">Android APK</a>.`
             }</span>
           </div>
 
@@ -1435,7 +1431,7 @@ function render(): void {
         <div>${
           nativeAndroid
             ? 'Native Android build: scheduled chimes use exact local alarms and per-tone Notification Channels — works offline, closed, or locked.'
-            : 'Works offline as an installed PWA. With Background Push active, scheduled chimes arrive even when the tab is closed or your phone is locked.'
+            : `Download the <a href="${ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-bright)">Android APK</a> for custom notification sounds when closed or locked. Web alerts still run in the browser with Background Push.`
         }</div>
         <div class="footer-shortcuts hide-mobile">
           <span class="footer-shortcut"><kbd class="kbd">Space</kbd> Start/Pause</span>
@@ -1490,17 +1486,6 @@ function bindEvents(): void {
     } else if (permission === 'denied') {
       showToast(nativeAndroid ? 'Enable notifications for Time Feel in Android Settings' : 'Enable notifications in your browser site settings');
     }
-  });
-
-  document.getElementById('btn-install')?.addEventListener('click', async () => {
-    if (!installPrompt) return;
-    await installPrompt.prompt();
-    const res = await installPrompt.userChoice;
-    if (res.outcome === 'accepted') {
-      showToast('Time Feel installed');
-    }
-    installPrompt = null;
-    render();
   });
 
   document.getElementById('btn-mute')?.addEventListener('click', () => {
@@ -1843,19 +1828,6 @@ document.addEventListener('visibilitychange', () => {
       updateDialDOM(Date.now());
     }
   }
-});
-
-// PWA install prompt
-window.addEventListener('beforeinstallprompt', (e) => {
-  e.preventDefault();
-  installPrompt = e as BeforeInstallPromptEvent;
-  render();
-});
-
-window.addEventListener('appinstalled', () => {
-  installPrompt = null;
-  render();
-  showToast('Time Feel installed to your device');
 });
 
 // Service Worker registration & notification action callbacks
